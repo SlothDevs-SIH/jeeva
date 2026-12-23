@@ -1,0 +1,33 @@
+@import "tailwindcss";
+@import "@fontsource-variable/anybody/standard.css";
+@import "@fontsource-variable/instrument-sans/wght.css";
+@theme {
+  --font-sans: "Instrument Sans Variable", "Noto Sans Devanagari", "Nirmala UI", system-ui, sans-serif;
+  --font-show: "Anybody Variable", "Instrument Sans Variable", "Noto Sans Devanagari", "Nirmala UI", sans-serif;
+  --color-haze: #dce5e3; --color-paper: #f5f9f8; --color-ink: #08282e; --color-tide: #3b5b61; --color-line: #b7c8c6;
+  --color-yes: #00724a; --color-no: #c4231b; --color-wait: #e79a00; --color-amber: #875600;
+}
+/* The app runs at night by default; the same names simply change value. */
+.night { --color-haze: #06191d; --color-paper: #0c272d; --color-ink: #eaf3f1; --color-tide: #a3bdbd; --color-line: #234a52; --color-yes: #35d594; --color-no: #ff7a6e; --color-wait: #ffc043; --color-amber: #ffc043; color-scheme: dark; }
+html { scrollbar-color: var(--color-line) transparent; }
+body { margin: 0; background: var(--color-haze); color: var(--color-ink); font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+.show { font-family: var(--font-show); font-stretch: 112%; font-weight: 680; letter-spacing: -0.025em; line-height: 0.98; text-wrap: balance; }
+.wide { font-stretch: 145%; } .thin { font-stretch: 75%; }
+.num { font-variant-numeric: tabular-nums; }
+.on-yes { color: #fff } .night .on-yes, .night .on-no { color: #06191d } .on-no { color: #fff }
+button, a, select, input { -webkit-tap-highlight-color: transparent; }
+button { cursor: pointer; } button:disabled { cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--color-wait); outline-offset: 3px; border-radius: 8px; }
+.tag { position: absolute; left: 0; top: 0; will-change: transform; pointer-events: none; }
+.tag > * { transform: translate(-50%, -100%); }
+.skip { position: absolute; left: 1rem; top: -5rem; z-index: 60; } .skip:focus { top: 1rem; }
+input[type=range] { appearance: none; height: 44px; background: transparent; width: 100%; }
+input[type=range]::-webkit-slider-runnable-track { height: 6px; border-radius: 6px; background: linear-gradient(to right, var(--color-ink) var(--fill, 50%), var(--color-line) var(--fill, 50%)); }
+input[type=range]::-moz-range-track { height: 6px; border-radius: 6px; background: var(--color-line); } input[type=range]::-moz-range-progress { height: 6px; border-radius: 6px; background: var(--color-ink); }
+input[type=range]::-webkit-slider-thumb { appearance: none; width: 28px; height: 28px; margin-top: -11px; border-radius: 9px; background: var(--color-ink); border: 4px solid var(--color-paper); box-shadow: 0 0 0 2px var(--color-ink); }
+input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 9px; background: var(--color-ink); border: 4px solid var(--color-paper); box-shadow: 0 0 0 2px var(--color-ink); }
+@keyframes ring { 0%, 100% { transform: rotate(0) } 10%, 30% { transform: rotate(-9deg) } 20%, 40% { transform: rotate(9deg) } 50% { transform: rotate(0) } }
+.ringing { animation: ring 1.3s ease-in-out infinite; }
+@keyframes fillup { from { transform: scaleX(0) } } .fillup { animation: fillup linear both; transform-origin: left; }
+@keyframes stamp { from { transform: scale(1.35); opacity: 0 } } .stamp { animation: stamp .32s cubic-bezier(.2, 1.3, .4, 1) both; }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }

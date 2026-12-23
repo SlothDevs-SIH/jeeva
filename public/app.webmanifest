@@ -1,0 +1,1 @@
+{ "name": "Jeeva", "short_name": "Jeeva", "description": "Find the hospital that says yes", "start_url": "./#/app", "scope": "./", "display": "standalone", "background_color": "#06191d", "theme_color": "#06191d", "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }] }

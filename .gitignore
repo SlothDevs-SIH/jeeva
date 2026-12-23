@@ -1,0 +1,11 @@
+node_modules/
+dist/
+# Case log written by the server
+data/
+# 11 MB OpenStreetMap extract; the built road file is in public/
+data-raw/
+# Version 1 and old slides: they show invented answers beside real hospital names
+archive/
+deck/
+.claude/
+.env*
