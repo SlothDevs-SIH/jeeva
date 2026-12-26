@@ -1,0 +1,83 @@
+# Jeeva with Docker Compose.
+#
+#   docker compose up --build                 just the app (the default, and all the prototype needs)
+#   docker compose --profile full up --build  app + PostgreSQL/PostGIS + Redis + OSRM
+#
+# The default build needs none of the extra services: records go to an embedded SQLite file (DATABASE_FILE)
+# and timers, locks and short-lived state live in the app's own memory. The `full` profile starts the services
+# the study guide describes for a larger deployment, so they can be tried; the app only uses them if it is told to
+# through the optional variables below. Without those variables it ignores them.
+#
+# Variables the app reads:
+#   PORT           port inside the container (default 4600)
+#   DATABASE_FILE  path of the SQLite file (default /app/data/jeeva.db, on the jeeva-data volume)
+#   JEEVA_SECRET   secret for signing sessions; set a long random value, never commit it (e.g. in a .env file)
+#   DATABASE_URL, REDIS_URL, OSRM_URL  optional, only meaningful with the `full` profile
+
+services:
+  app:
+    build: .
+    image: jeeva:latest
+    restart: unless-stopped
+    ports:
+      - "4600:4600"
+    environment:
+      PORT: "4600"
+      DATABASE_FILE: /app/data/jeeva.db
+      # Empty means a fresh random secret each start, so every device must join again after a restart.
+      JEEVA_SECRET: ${JEEVA_SECRET:-}
+      # Uncomment with `--profile full`:
+      # DATABASE_URL: postgres://jeeva:${POSTGRES_PASSWORD:-jeeva}@postgres:5432/jeeva
+      # REDIS_URL: redis://redis:6379
+      # OSRM_URL: http://osrm:5000
+    volumes:
+      - jeeva-data:/app/data
+    # The image's HEALTHCHECK hits /healthz; Compose restarts the app if it stays unhealthy.
+
+  postgres:
+    profiles: ["full"]
+    image: postgis/postgis:16-3.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jeeva
+      POSTGRES_USER: jeeva
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jeeva}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jeeva -d jeeva"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    profiles: ["full"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Append-only file, so timers and locks survive a Redis restart; the app must still rebuild them if Redis is lost.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  osrm:
+    profiles: ["full"]
+    image: osrm/osrm-backend:v5.27.1
+    restart: unless-stopped
+    # Needs a prepared extract in ./osrm (once):
+    #   docker run --rm -v ./osrm:/data osrm/osrm-backend:v5.27.1 osrm-extract -p /opt/car.lua /data/mumbai.osm.pbf
+    #   docker run --rm -v ./osrm:/data osrm/osrm-backend:v5.27.1 osrm-partition /data/mumbai.osrm
+    #   docker run --rm -v ./osrm:/data osrm/osrm-backend:v5.27.1 osrm-customize /data/mumbai.osrm
+    # Without it the app keeps routing on its own road file (public/mumbai-roads.json).
+    command: ["osrm-routed", "--algorithm", "mld", "/data/mumbai.osrm"]
+    volumes:
+      - ./osrm:/data:ro
+
+volumes:
+  jeeva-data:
+  pg-data:
+  redis-data:

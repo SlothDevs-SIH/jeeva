@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { Baby, Bone, Brain, Check, ChevronRight, HeartPulse, Navigation, Share2, Siren, WifiOff, X } from 'lucide-react'
+import { Baby, Bone, Brain, Check, ChevronRight, HeartPulse, LocateFixed, Navigation, Phone as PhoneIcon, Share2, Siren, WifiOff, X } from 'lucide-react'
 import { CITY } from '../engine/city.ts'
 import { NEEDS, NEED_IDS } from '../engine/needs.ts'
 import { NOTE_OPTIONS, type Note as CareNote } from '../engine/network.ts'
@@ -8,6 +8,8 @@ import { stableRange, type Ranked } from '../engine/score.ts'
 import type { Age, Need } from '../engine/types.ts'
 import { Problem, type Act, type Crew, type Signal } from '../lib/link.ts'
 import { loadRoads } from '../lib/roads.ts'
+import { locate } from '../lib/geo.ts'
+import { EMERGENCY, phones, type Phone } from '../lib/offline.ts'
 import { Btn, Choice, cx, mins, Note, Sheet, State, useNow, useSteady } from './ui.tsx'
 import { useWords } from './words.ts'
 const CityMap = lazy(() => import('./CityMap.tsx'))
@@ -16,7 +18,9 @@ const ICON: Record<Need, typeof Brain> = { stroke: Brain, stemi: HeartPulse, tra
 const OPEN = 'jeeva-open-case', recall = () => { try { return sessionStorage.getItem(OPEN) } catch { return null } }, remember = (c: string | null) => { try { c ? sessionStorage.setItem(OPEN, c) : sessionStorage.removeItem(OPEN) } catch { /* private mode */ } }
 
 export function CrewStart({ act, onCase }: { act: Act; onCase: (code: string) => void }) {
-  const t = useWords(), [kind, setKind] = useState<'ambulance' | 'transfer'>('ambulance'), [need, setNeed] = useState<Need | null>(null), [age, setAge] = useState<Age>('Adult'), [place, setPlace] = useState<string | null>(null), [stable, setStable] = useState(false), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [near, setNear] = useState(''), open = recall()
+  const t = useWords(), [kind, setKind] = useState<'ambulance' | 'transfer'>('ambulance'), [need, setNeed] = useState<Need | null>(null), [age, setAge] = useState<Age>('Adult'), [place, setPlace] = useState<string | null>(null), [stable, setStable] = useState(false), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [near, setNear] = useState(''), [geo, setGeo] = useState(''), [finding, setFinding] = useState(false), open = recall()
+  // The fix only fills in the place; the crew can still change it, and a refusal just says so.
+  const findMe = async () => { setFinding(true); setGeo(''); const f = await locate(); setFinding(false); if (!f.ok) return setGeo(f.message); setPlace(f.place.id); setGeo(`${f.far ? 'Nearest listed place' : 'Nearest pick-up place'}: ${f.place.label}, ${f.km < 1 ? `${Math.round(f.km * 1000)} m` : `${f.km.toFixed(1)} km`} away. Change it below if that is wrong.`) }
   const send = async () => {
     setBusy(true); setErr(''); setNear('')
     try { const r = await act('create', { kind, need: need!, age, place: place!, stable }); if (r.code) onCase(r.code) }
@@ -32,11 +36,13 @@ export function CrewStart({ act, onCase }: { act: Act; onCase: (code: string) =>
     {open && <a href={'#/crew/' + open} className="flex min-h-16 items-center justify-between gap-3 rounded-2xl border-2 border-wait px-5 text-lg font-semibold">{t('openCase')}<ChevronRight aria-hidden="true" /></a>}
     <h1 className="show text-4xl">{t('whatNeed')}</h1>
     <Choice label={t('whatNeed')} hideLabel big value={need} onPick={setNeed} items={NEED_IDS.map(n => ({ id: n, label: t(n), icon: ICON[n] }))} />
+    <div className="grid gap-2"><Btn look="line" disabled={finding} onClick={() => void findMe()}><LocateFixed size={20} aria-hidden="true" />{finding ? 'Finding your location' : 'Use my location'}</Btn>{geo && <p role="status" className="text-tide">{geo}</p>}</div>
     <Choice label={t('where')} cols="grid-cols-2" value={place} onPick={setPlace} items={CITY.places.map(p => ({ id: p.id, label: p.label }))} />
     <Choice label={t('ageGroup')} cols="grid-cols-3" value={age} onPick={setAge} items={(['Child', 'Adult', 'Older adult'] as Age[]).map(a => ({ id: a, label: t(a) }))} />
     <Choice label={t('start')} cols="grid-cols-2" value={kind} onPick={setKind} items={[{ id: 'ambulance', label: t('pickup') }, { id: 'transfer', label: t('transfer') }]} />
     <div className="fixed inset-x-0 bottom-0 z-10 border-t-2 border-line bg-haze px-4 pb-5 pt-3"><div className="mx-auto grid max-w-2xl gap-3">
       {err && <Note tone="no"><b>{err}</b>{near && <span className="block">Nearest that can treat this: {near}</span>}</Note>}
+      {near && <Lifeline />}
       {kind === 'transfer' && <label className="flex min-h-14 cursor-pointer items-center gap-4 rounded-2xl border-2 border-wait px-4 font-semibold leading-tight"><input type="checkbox" checked={stable} onChange={e => setStable(e.target.checked)} className="size-7 shrink-0 accent-[var(--color-ink)]" />{t('stable')}</label>}
       <p id="summary" role="status" className="font-semibold">{missing || `${t(need!)}, ${t(age)}, ${where}`}</p>
       <Btn big look="yes" className="min-h-20" aria-describedby="summary" disabled={!!missing || busy} onClick={send}>{t('askThree')}</Btn></div></div>
@@ -70,7 +76,8 @@ export function CrewCase({ view: v, signal, act, waiting, night = true, embed, s
   const name = (id: string | null) => CITY.hospitals.find(h => h.id === id)?.name ?? '', ask = v.asks.find(a => a.id === (v.confirmed ?? v.heading)), adv = v.advice, yes = v.asks.find(a => a.id === adv?.id), nearest = v.ranking.find(r => r.nearest), max = Math.max(...v.ranking.map(r => r.expected), 1), head = v.heading ?? v.ranking[0]?.id ?? null
   if (v.outcome) return <main className={cx('grid content-center gap-5 p-6', embed ? 'h-full' : 'min-h-[80svh] mx-auto max-w-xl')}><p className="stamp grid size-20 place-items-center rounded-3xl bg-yes on-yes"><Check size={44} strokeWidth={3} aria-hidden="true" /></p><h1 className="show text-4xl">{v.outcome === 'treated' ? `${name(v.heading)} ${v.confirmed ? 'kept its promise' : 'took the patient'}` : 'Case closed'}</h1><p className="text-lg text-tide">{v.outcome === 'treated' ? 'Its record has been updated, and the next crew will see it.' : 'The hospitals that were asked have been released.'} This case, with its age group and care facts, is deleted in {Math.max(0, Math.ceil(v.expiresAt - v.clock))} simulated minutes.</p>{onNew && <Btn big onClick={onNew}>Start another request</Btn>}</main>
   const panel = <div className="grid grid-cols-[minmax(0,1fr)] content-start gap-4 p-4" aria-live="polite">
-    {!signal.online && <Note tone="wait"><b className="flex items-center gap-2"><WifiOff size={18} aria-hidden="true" />{t('noSignal')}</b>{t('lastHeard')} {Math.max(0, Math.round((now - signal.at) / 1000))} {t('secOld')}</Note>}
+    {!signal.online && <Note tone="wait"><b className="flex items-center gap-2"><WifiOff size={18} aria-hidden="true" />{t('noSignal')}</b>{t('lastHeard')} {Math.max(0, Math.round((now - signal.at) / 1000))} {t('secOld')}{waiting > 0 && <span className="block font-semibold">{waiting} {waiting === 1 ? 'choice is' : 'choices are'} saved on this phone and will be sent when the signal is back.</span>}</Note>}
+    {!signal.online && <Lifeline ids={[...new Set([v.confirmed ?? v.heading, ...v.asks.map(a => a.id)].filter((x): x is string => !!x))]} />}
     {(unsent || waiting > 0) && <Note tone="wait">{t('notSent')}</Note>}
     {err && <Note tone="no">{err}</Note>}
     {signal.dropped && <Note tone="no"><b>Your last choice could not be applied after the signal came back.</b> {signal.dropped}.</Note>}
@@ -101,6 +108,15 @@ export function CrewCase({ view: v, signal, act, waiting, night = true, embed, s
     {sheet === 'cancel' && <Sheet title={t('cancel')} onClose={() => setSheet(null)}><p className="mb-6 text-lg">{t('cancelWhy')}</p><div className="grid gap-5"><Btn look="line" className="min-h-20" onClick={() => setSheet(null)}>{t('keepIt')}</Btn><Btn big look="no" onClick={() => { void run('cancel', { code: v.code }); setSheet(null) }}>{t('cancel')}</Btn></div></Sheet>}
     {sheet === 'family' && <FamilySheet token={v.family} onClose={() => setSheet(null)} />}
   </main>
+}
+/** Numbers to phone with no signal, read from this phone's own copy. 108 is always there. */
+function Lifeline({ ids }: { ids?: string[] }) {
+  const [list, setList] = useState<Phone[]>([]); useEffect(() => { let on = true; phones().then(l => { if (on) setList(l) }, () => {}); return () => { on = false } }, [])
+  const shown = (ids ?? []).flatMap(id => list.filter(p => p.id === id))
+  return <section aria-label="Phone numbers" className="grid gap-2 rounded-2xl border-2 border-line p-3">
+    <div className="grid grid-cols-2 gap-2">{EMERGENCY.map(e => <a key={e.tel} href={'tel:' + e.tel} className="flex min-h-14 items-center justify-center gap-2 rounded-2xl bg-ink px-3 text-xl font-semibold text-paper"><PhoneIcon size={20} aria-hidden="true" />{e.tel}<span className="sr-only">, {e.label}</span></a>)}</div>
+    {shown.length > 0 && <ul className="grid gap-1">{shown.map(p => <li key={p.id} className="flex items-center justify-between gap-3"><span className="font-semibold leading-tight">{p.name}<span className="block font-normal text-tide">{p.area}</span></span>{p.tel ? <a href={'tel:' + p.tel} className="min-h-12 shrink-0 content-center font-semibold underline underline-offset-4">{p.tel}</a> : <span className="shrink-0 text-tide">No number in this demo</span>}</li>)}</ul>}
+  </section>
 }
 function CareFacts({ need, note, name, onSend, onClose }: { need: Need; note: CareNote; name: string; onSend: (n: CareNote) => void; onClose: () => void }) {
   const t = useWords(), [n, set] = useState(note)

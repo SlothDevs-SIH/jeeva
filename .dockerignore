@@ -1,0 +1,16 @@
+# Keep the build context small and free of secrets and local records.
+node_modules
+dist
+data
+data-raw
+archive
+deck
+media
+.git
+.github
+.claude
+.env*
+*.log
+Dockerfile
+docker-compose.yml
+tests/browser/*.png
