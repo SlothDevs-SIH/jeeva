@@ -62,7 +62,7 @@ No Wi-Fi? The landing page has both screens side by side and works without the s
 
 ## The server API
 
-The demo screens use their own simple routes (`/api/enter`, `/api/do/...`, `/api/stream/...`). Next to them the server now has the API from the study guide, over the same rules and the same hospitals:
+The demo screens use their own simple routes (`/api/enter`, `/api/do/...`, `/api/stream/...`). Next to them the server now has a REST API, over the same rules and the same hospitals:
 
 | Address | Who | Does |
 |---|---|---|
