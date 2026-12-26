@@ -10,26 +10,72 @@ import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { CITY } from '../src/engine/city.ts'
 import { Roads } from '../src/engine/roads.ts'
-import { Network, Refused, type Name } from '../src/engine/network.ts'
+import { Network, Refused, type Name, type LogLine } from '../src/engine/network.ts'
+import { openStore } from './store.ts'
+import { MemoryFastMem } from './fastmem.ts'
+import { createOrchestrator, type OrchestratorOptions } from './orchestrator.ts'
+import { createApi, type Counters } from './api.ts'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.png': 'image/png' }
 const CREW: Name[] = ['create', 'confirm', 'head', 'note', 'outcome', 'cancel'], DESK: Name[] = ['seen', 'answer', 'ready', 'report'], CONTROL: Name[] = ['conditions', 'staleReports', 'reset']
 type Session = { role: 'control' } | { role: 'crew'; cases: Set<string> } | { role: 'hospital'; id: string }
 interface Stream { res: http.ServerResponse; view: () => unknown; last: string; hospital?: string; ip: string; beat: number }
-export interface Options { logFile: string; dist?: string; tickMs?: number; pace?: number; trustLocal?: boolean }
+export interface Options {
+  logFile: string; dist?: string; tickMs?: number; pace?: number; trustLocal?: boolean
+  /** SQLite file for the durable store. Default ':memory:' here; the command line uses DATABASE_FILE or data/jeeva.db. */
+  dbFile?: string
+  /** JWT signing secret (32+ bytes) and provider webhook secret. Default: JEEVA_SECRET / JEEVA_WEBHOOK_SECRET, else random per start. */
+  secret?: string; webhookSecret?: string
+  /** Extra host names to answer to (e.g. a domain in front of Docker). Default: ALLOWED_HOSTS, comma-separated. */
+  allowedHosts?: string[]
+  /** Invented ICU beds per hospital for the store. Default: the last report's free beds, or 2 when it never reported. */
+  beds?: Record<string, number>
+  /** One JSON access-log line per request on stdout. The command line turns it on; tests leave it off. */
+  accessLog?: boolean
+  tokenTtlSec?: number; registryFile?: string; twinHours?: number
+  deadlineMs?: OrchestratorOptions['deadlineMs']; possibleMs?: number; holdMin?: number; queueMs?: number; sweepMs?: number; retryMs?: number
+  provider?: OrchestratorOptions['provider']; doctorPins?: Record<string, string>; createLimit?: number; breaker?: OrchestratorOptions['breaker']
+}
+const IDEM_DO: Name[] = ['confirm', 'head', 'note', 'outcome']
+const quiet = () => !!process.env.VITEST
 
 export function createApp(o: Options) {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, 'public', CITY.roadFile), 'utf8'))
+  // The durable store holds every record and event. The JSONL log is still written as before (and imported once per line),
+  // so an old data folder keeps working and the file stays a plain, readable audit copy.
+  const store = openStore(o.dbFile ?? ':memory:')
+  store.seedHospitals(CITY.hospitals.map(h => ({ ...h, beds: { icu: o.beds?.[h.id] ?? (h.report ? h.report.beds : 2) } })))
   // A full disk must not stop a live case, so a failed write is reported and the server carries on.
   let logBroken = false
-  const write = (l: object) => { try { fs.appendFileSync(o.logFile, JSON.stringify({ at: new Date().toISOString(), ...l }) + '\n'); logBroken = false } catch (e) { if (!logBroken) console.error('The log cannot be written, so new records will be lost on restart:', (e as Error).message); logBroken = true } }
-  const net = new Network(CITY, new Roads(raw, CITY.floods), { random: () => randomInt(0, 2 ** 31) / 2 ** 31, onLog: write })
-  // The log is the only memory. Records survive a restart; cases, ages and places are never written, so they do not.
-  if (fs.existsSync(o.logFile)) {
-    const lines = fs.readFileSync(o.logFile, 'utf8').split('\n').flatMap(l => { try { const j = l.trim() ? JSON.parse(l) : null; return j && typeof j === 'object' ? [j] : [] } catch { return [] } })
-    for (const l of lines.slice(lines.findLastIndex(l => l.event === 'reset') + 1)) if (l.event === 'result' && ['yes', 'no', 'silent'].includes(l.answer)) net.learn(l.hospital, { daysAgo: Math.max(0, (Date.now() - Date.parse(l.at)) / 864e5) || 0, answer: l.answer, minutes: l.minutes ?? null, kept: l.kept ?? null })
+  const mirror = (line: string, l: LogLine) => {
+    try { if (store.importLine(line) === 'skipped') store.appendEvent({ type: 'engine.' + l.event, hospitalId: l.hospital ?? null, payload: { case: l.case, need: l.need ?? null, minutes: l.minutes ?? null, reason: l.reason ?? null }, actor: 'engine' }) }
+    catch (e) { console.error('An engine event could not be saved to the store:', (e as Error).message) }
   }
+  const write = (l: LogLine | { event: 'reset' }) => {
+    const line = JSON.stringify({ at: new Date().toISOString(), ...l })
+    try { fs.appendFileSync(o.logFile, line + '\n'); logBroken = false } catch (e) { if (!logBroken) console.error('The log cannot be written, so new records will be lost on restart:', (e as Error).message); logBroken = true }
+    mirror(line, l as LogLine)
+  }
+  const net = new Network(CITY, new Roads(raw, CITY.floods), { random: () => randomInt(0, 2 ** 31) / 2 ** 31, onLog: write })
+  // Records survive a restart; cases, ages and places are never written, so they do not. Old log lines are imported once,
+  // then every hospital's record is relearned from the store, oldest answer first.
+  try { store.importLog(o.logFile) } catch (e) { console.error('The old log could not be imported:', (e as Error).message) }
+  for (const h of net.hospitals) for (const a of store.answersFor(h.id).reverse()) net.learn(h.id, a)
+
+  const envSecret = o.secret ?? process.env.JEEVA_SECRET
+  const secret = envSecret && Buffer.byteLength(envSecret) >= 32 ? envSecret : randomBytes(32).toString('base64url')
+  if (secret !== envSecret && !quiet()) console.warn(envSecret ? 'JEEVA_SECRET is shorter than 32 bytes, so a random one is used: tokens end with this run.' : 'No JEEVA_SECRET set, so a random one is used: tokens end with this run.')
+  const webhookSecret = o.webhookSecret ?? process.env.JEEVA_WEBHOOK_SECRET ?? randomBytes(32).toString('base64url')
+  const mem = new MemoryFastMem()
+  const orch = createOrchestrator({ store, mem, net, provider: o.provider, deadlineMs: o.deadlineMs, possibleMs: o.possibleMs, holdMin: o.holdMin, queueMs: o.queueMs, sweepMs: o.sweepMs, retryMs: o.retryMs, doctorPins: o.doctorPins, createLimit: o.createLimit, breaker: o.breaker })
+  const counters: Counters = { responses: {}, errors: 0 }
+  const replies = new Map<string, { until: number; status: number; body: unknown }>()
+  const remember = (k: string, status: number, body: unknown) => {
+    const now = Date.now(); if (replies.size >= 5000) for (const [x, v] of replies) if (v.until <= now || replies.size >= 5000) replies.delete(x); else break
+    replies.set(k, { until: now + 864e5, status, body })
+  }
+  const allowedHosts = new Set((o.allowedHosts ?? (process.env.ALLOWED_HOSTS ?? '').split(',')).map(h => h.trim().toLowerCase()).filter(Boolean))
   const digits = () => String(randomInt(0, 1e6)).padStart(6, '0'), codes = new Map<string, string>()
   const unique = () => { let c = digits(); while ([...codes.values()].includes(c)) c = digits(); return c }
   codes.set('crew', unique()); for (const h of net.hospitals) codes.set(h.id, unique())
@@ -41,7 +87,7 @@ export function createApp(o: Options) {
   if (o.dist && fs.existsSync(o.dist)) load(o.dist)
 
   const local = (ip: string) => (o.trustLocal ?? true) && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip)
-  const goodHost = (h = '') => { const n = h.replace(/:\d+$/, '').replace(/^\[|\]$/g, ''); return n === 'localhost' || n === '::1' || /^(\d{1,3}\.){3}\d{1,3}$/.test(n) }
+  const goodHost = (h = '') => { const n = h.replace(/:\d+$/, '').replace(/^\[|\]$/g, ''); return n === 'localhost' || n === '::1' || /^(\d{1,3}\.){3}\d{1,3}$/.test(n) || allowedHosts.has(n.toLowerCase()) }
   const who = (req: http.IncomingMessage): Session | null => { const t = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1]; if (t) return sessions.get(t) ?? null; return local(req.socket.remoteAddress ?? '') ? { role: 'control' } : null }
   const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
@@ -55,7 +101,7 @@ export function createApp(o: Options) {
     if (!s) return null
     if (kind === 'crew' && (s.role === 'control' || (s.role === 'crew' && s.cases.has(id)))) return () => (net.cases.some(c => c.code === id) ? { ...net.crewView(id), pace } : { gone: true })
     if (kind === 'hospital' && net.hospitals.some(h => h.id === id) && (s.role === 'control' || (s.role === 'hospital' && s.id === id))) return () => net.hospitalView(id)
-    if (kind === 'control' && s.role === 'control') return () => ({ ...net.controlView(), pace, codes: Object.fromEntries(codes), addresses: addresses() })
+    if (kind === 'control' && s.role === 'control') return () => ({ ...net.controlView(), pace, codes: Object.fromEntries(codes), pins: Object.fromEntries(orch.pins), addresses: addresses() })
     return null
   }
   const push = () => { for (const s of streams) { const j = JSON.stringify(s.view()); if (j !== s.last) { s.last = j; s.beat = Date.now(); s.res.write(j + '\n') } else if (Date.now() - s.beat > 8000) { s.beat = Date.now(); s.res.write('\n') } } }
@@ -63,14 +109,24 @@ export function createApp(o: Options) {
   let lastTick = Date.now()
   const timer = setInterval(() => { const now = Date.now(), dt = Math.min(2, (now - lastTick) / 1000); lastTick = now; try { if (net.cases.length) net.tick(dt * pace); push() } catch (e) { console.error(e) } }, o.tickMs ?? 400)
 
+  const api = createApi({ store, mem, net, orch, secret, webhookSecret, codes, fails, local, same, session: who, counters, tokenTtlSec: o.tokenTtlSec, registryFile: o.registryFile, twinHours: o.twinHours })
   const server = http.createServer((req, res) => {
     const ip = req.socket.remoteAddress ?? '?', send = (c: number, b: unknown) => { res.writeHead(c, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(b)) }
+    const t0 = performance.now()
+    res.on('finish', () => {
+      const c = res.statusCode, k = Math.floor(c / 100) + 'xx'; counters.responses[k] = (counters.responses[k] ?? 0) + 1; if (c >= 500) counters.errors++
+      // One JSON line per request. No query string, body or token; a relative's link is masked because it is the key to their view.
+      if (o.accessLog) console.log(JSON.stringify({ at: new Date().toISOString(), method: req.method, path: (req.url ?? '').split('?')[0].replace(/^(\/api\/stream\/family\/)[^/]+/, '$1*').slice(0, 200), status: c, ms: Math.round(performance.now() - t0), ip }))
+    })
     let u: URL; try { u = new URL(req.url ?? '/', 'http://x') } catch { return send(400, { error: 'Bad address' }) }
     res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('X-Frame-Options', 'DENY')
     res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
     if (!goodHost(req.headers.host)) return send(421, { error: 'Open this page by its address' })
     // Another web page open on this computer must not be able to act here, or to pose as a hospital that is listening.
     if (u.pathname.startsWith('/api/') && !['same-origin', 'none', undefined].includes(req.headers['sec-fetch-site'] as string | undefined)) return send(403, { error: 'Open Jeeva directly' })
+    // The REST API, login tokens, health, metrics, model and twin (server/api.ts). /webhooks/ is outside /api/ on purpose:
+    // the phone provider is not a browser, so it is checked by its HMAC signature instead of Sec-Fetch-Site.
+    if (api.handle(req, res, u, ip)) return
     if (req.method === 'GET' && u.pathname === '/api/hello') { const s = who(req); return send(200, { live: true, role: s?.role ?? null, id: s?.role === 'hospital' ? s.id : null }) }
     const st = /^\/api\/stream\/(crew|hospital|family|control)\/([\w-]{1,20})$/.exec(u.pathname)
     if (req.method === 'GET' && st) {
@@ -83,6 +139,8 @@ export function createApp(o: Options) {
     if (req.method === 'POST' && (u.pathname === '/api/enter' || u.pathname === '/api/pace' || u.pathname.startsWith('/api/do/'))) {
       let body = '', big = false
       req.on('data', d => { if (big) return; body += d; if (body.length > 4000) { big = true; send(413, { error: 'Too much data' }); req.destroy() } })
+      let memo: string | null = null
+      const reply = (c: number, b: unknown) => { if (memo && c < 500) remember(memo, c, b); send(c, b) }
       return void req.on('end', () => {
         if (big) return
         try {
@@ -103,11 +161,18 @@ export function createApp(o: Options) {
           const name = u.pathname.slice(8) as Name
           if (![...CREW, ...DESK, ...CONTROL].includes(name)) return send(404, { error: 'Unknown action' })
           if (!allowed(s, name, a)) return send(403, { error: 'This screen cannot do that' })
+          // A queued action resent after a lost reply carries the same Idempotency-Key: answer it from the record, do not act twice.
+          const ik = req.headers['idempotency-key']
+          if (typeof ik === 'string' && IDEM_DO.includes(name)) {
+            if (!/^[\x21-\x7e]{1,64}$/.test(ik)) throw new Refused('The Idempotency-Key must be 1 to 64 letters, digits or dashes')
+            memo = (/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? 'local:' + ip) + '|' + ik
+            const old = replies.get(memo); if (old && old.until > Date.now()) return send(old.status, old.body)
+          }
           const out = net.run(name, a as never) as { code?: string } | undefined
           if (name === 'create' && s.role === 'crew' && out?.code) s.cases.add(out.code)
           if (name === 'reset') write({ event: 'reset' })
-          push(); send(200, out ?? { ok: true })
-        } catch (e) { if (e instanceof Refused) send(400, { error: e.message }); else { console.error(e); send(500, { error: 'Something went wrong on the server' }) } }
+          push(); reply(200, out ?? { ok: true })
+        } catch (e) { if (e instanceof Refused) reply(400, { error: e.message }); else { console.error(e); send(500, { error: 'Something went wrong on the server' }) } }
       })
     }
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -118,14 +183,20 @@ export function createApp(o: Options) {
   })
   function addresses() { const a = server.address(); if (!a || typeof a === 'string' || a.address === '127.0.0.1') return []; return Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal).map(n => `http://${n!.address}:${a.port}`) }
   server.on('close', () => clearInterval(timer))
-  return { server, net, codes, stop: () => new Promise<void>(r => { for (const s of streams) s.res.destroy(); server.close(() => r()); server.closeAllConnections() }) }
+  let stopped: Promise<void> | null = null
+  const stop = () => (stopped ??= new Promise<void>(r => { for (const s of streams) s.res.destroy(); api.closeStreams(); server.close(() => r()); server.closeAllConnections() })
+    .then(async () => { clearInterval(timer); await orch.close(); try { store.close() } catch { /* already closed */ } }))
+  return { server, net, codes, store, mem, orch, secret, webhookSecret, pins: orch.pins, stop }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const lan = process.argv.includes('--lan'), port = Number(process.env.PORT ?? 4600), dist = path.join(ROOT, 'dist')
   if (!fs.existsSync(dist)) console.log('No built site yet. Run "npm run build" first; the live API still works.')
   fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true })
-  const { server, codes } = createApp({ logFile: path.join(ROOT, 'data', 'jeeva-log.jsonl'), dist })
+  const dbFile = process.env.DATABASE_FILE || path.join(ROOT, 'data', 'jeeva.db'); if (dbFile !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(dbFile)), { recursive: true })
+  const app = createApp({ logFile: path.join(ROOT, 'data', 'jeeva-log.jsonl'), dist, dbFile, registryFile: path.join(ROOT, 'data', 'model-registry.json'), accessLog: true }), { server, codes } = app
+  // Docker sends SIGTERM: stop taking requests, let the queue finish its pass, close the database cleanly.
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) process.once(sig, () => { void app.stop().finally(() => process.exit(0)) })
   server.on('error', (e: NodeJS.ErrnoException) => { console.error(e.code === 'EADDRINUSE' ? `Port ${port} is busy. Jeeva may already be running, or set PORT to another number.` : e.message); process.exit(1) })
   server.listen(port, lan ? '0.0.0.0' : '127.0.0.1', () => {
     console.log(`Jeeva is running at http://localhost:${port}`)

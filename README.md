@@ -41,7 +41,13 @@ No Wi-Fi? The landing page has both screens side by side and works without the s
 | `src/engine/params.ts` | Every assumption in one place, with where it came from |
 | `src/engine/mumbai.ts` | The city pack: hospitals, flood spots, pick-up places. A new city is a new pack, a road file, and one line in `city.ts` |
 | `src/engine/sim.ts` | The simulation behind the "Test it" section |
-| `server/server.ts` | The live server. No dependencies and no database: an append-only log holds a random case code, times, the hospital, the need, its answer and whether it was kept |
+| `server/server.ts` | The live server for the demo screens. Still no npm dependencies. Hands every newer address to `server/api.ts` |
+| `server/api.ts`, `server/orchestrator.ts` | The REST API below, and the flow behind it: request, three asks, calls, answers, confirm, outcome |
+| `server/store.ts` | The durable store: Node's built-in SQLite, laid out like the PostgreSQL design (requests, asks, beds, an append-only event log) |
+| `server/fastmem.ts`, `server/queue.ts` | Redis-style fast memory (idempotency, rate limits, deadlines, live messages) and the job queue with retries, dead letters and a circuit breaker, both in-process |
+| `server/auth.ts`, `server/validate.ts` | Signed login tokens, roles, per-record checks, PIN hashing, webhook signatures, and strict input checks |
+| `server/telephony.ts` | The call service and a simulated phone provider |
+| `src/engine/ml.ts`, `src/engine/twin.ts` | The acceptance model (trained, measured, kept in shadow) and the digital twin |
 | `src/city/` | The 3D road map |
 | `src/landing/`, `src/app/` | The site, and the crew, hospital, family and control screens |
 | `scripts/build-roads.mjs` | Turns an OpenStreetMap extract into `public/mumbai-roads.json` |
@@ -54,9 +60,55 @@ No Wi-Fi? The landing page has both screens side by side and works without the s
 - **Drive** is worked out on real roads, by hour and rain.
 - Hospitals too far past the nearest one drop to the end of the list. Those limits are placeholders that a medical lead must set.
 
+## The server API
+
+The demo screens use their own simple routes (`/api/enter`, `/api/do/...`, `/api/stream/...`). Next to them the server now has the API from the study guide, over the same rules and the same hospitals:
+
+| Address | Who | Does |
+|---|---|---|
+| `POST /api/token` | anyone with a code | Swaps an access code for a signed token (JWT, 1 hour; doctor and admin 15 minutes) |
+| `POST /api/requests` | ambulance | Starts asking. Needs an `Idempotency-Key` header: a double tap gives the same request back |
+| `GET /api/requests/{id}/stream` | that ambulance | Live updates (Server-Sent Events). The whole state comes first, then every change |
+| `POST /api/asks/{id}/answer` | that hospital's desk | `{"digit":"1"}` maybe, call the doctor; `{"digit":"2","reason":"No bed free"}` no |
+| `POST /api/asks/{id}/accept` | that hospital's duty doctor | `{"doctor":"Dr Meera Rao","pin":"123456"}` |
+| `POST /api/requests/{id}/confirm` | that ambulance | `{"hospital":"causeway"}`. Holds a bed and releases the others in one transaction; `409` if the last bed just went |
+| `POST /api/requests/{id}/outcome` | that ambulance | `{"treated":false}` asks three new hospitals from that door |
+| `POST /webhooks/telephony` | the phone provider | Key presses and call status, signed with HMAC (`X-Signature: t=...,v1=...`) |
+| `GET /healthz` | anyone | `{"ok":true,"db":"ok"}`, or 503 if the database is broken |
+| `GET /metrics` | anyone who can reach the server | Prometheus text: requests, asks, time to first answer, time to yes, silent share, broken promises, queue, circuit breaker, HTTP errors |
+| `GET /api/model`, `GET /api/twin?runs=10` | control screen or admin | The model report and the digital twin scenarios |
+
+Errors are JSON `{"error": "..."}` with 400 bad input, 401 not logged in, 403 not allowed, 404, 409 conflict, 429 too many (with `Retry-After`).
+
+**Getting a token.** Use the same codes as the screens. The crew code gives an ambulance token, a hospital code a desk token, a hospital code plus that hospital's duty doctor PIN a doctor token. The PINs are new each start and only this computer can read them: they are in the control data (`curl --max-time 1 localhost:4600/api/stream/control/all`, field `pins`). The control screen does not show them yet. On this computer, `{"role":"admin"}` with no code gives an admin token.
+
+```
+curl -X POST localhost:4600/api/token -H "Content-Type: application/json" -d "{\"code\":\"123456\"}"
+curl -X POST localhost:4600/api/requests -H "Content-Type: application/json" -H "Authorization: Bearer <token>" \
+  -H "Idempotency-Key: 7f3c-91ab-0001" -d "{\"need\":\"stroke\",\"ageBand\":\"older\",\"place\":\"dadar\"}"
+```
+
+**Settings** (environment variables):
+
+| Variable | Default | What |
+|---|---|---|
+| `PORT` | 4600 | Port |
+| `DATABASE_FILE` | `data/jeeva.db` | The SQLite file. Back up this file (and `data/jeeva-log.jsonl`) to keep the records |
+| `JEEVA_SECRET` | random each start | Signs login tokens. At least 32 characters. Without it every token stops working when the server restarts |
+| `JEEVA_WEBHOOK_SECRET` | random each start | Shared with the phone provider to sign webhooks |
+| `ALLOWED_HOSTS` | none | Extra host names to answer to, comma-separated, e.g. a domain in front of Docker. Without it only `localhost` and IP addresses work |
+
+**What is real now and what is still simulated.**
+
+- Real: the store (requests, asks, beds and every event survive a restart; confirming is one transaction and two confirms for one last bed give one 200 and one 409), signed tokens with roles and per-record checks, hashed PINs, input checks, rate limits, idempotency keys, signed webhooks, the queue with retries and a circuit breaker, timers rebuilt from the store after a restart (a "maybe" nobody accepts is released after 10 minutes, a bed hold returns after 45), live updates, health and metrics.
+- Simulated: the phone calls. A simulated provider plays every hospital's phone (each one acts out its invented manner), so no call or SMS leaves the computer. A real provider such as Exotel would plug into the same interface, but none is connected and none has been tried.
+- In-process stand-ins: SQLite stands in for PostgreSQL, and the fast memory and queue live inside the server instead of Redis and BullMQ. They are written to the same interfaces so a real Postgres or Redis client could replace them, but that has not been done, so the server runs as one process on one machine.
+- The model report trains on **invented** history until the server has recorded at least 200 real answers, and says so in its reply. The live ranking still uses the simple rule; the model only runs in shadow. The twin's numbers are simulated too.
+- The REST requests and the demo screens share hospitals, ranking and records, but a request made through the API does not appear on the demo screens.
+
 ## Tests
 
-`npm test` runs the rules, server and simulation tests. `npm run test:browser` drives real Chrome through a two-device case, a tunnel and a reload with the server switched off (build first; needs Google Chrome).
+`npm test` runs the rules, server, store, queue, security, call service, model, twin and API tests (the API tests start a real server on a spare port with an in-memory database). `npm run test:browser` drives real Chrome through a two-device case, a tunnel and a reload with the server switched off (build first; needs Google Chrome).
 
 ## What the simulation says, honestly
 
@@ -64,6 +116,6 @@ With the default settings (evening traffic, 1,000 made-up patients) the typical 
 
 ## Not built
 
-Real phone calls (answers come through a web page), HTTPS and real logins, agreements with any hospital, medical review, and a check of the Hindi and Marathi by a native-speaking medic.
+Real phone calls and SMS (a simulated provider plays the hospitals), a real PostgreSQL and Redis (stand-ins run inside the server), HTTPS, user accounts beyond shared access codes, agreements with any hospital, medical review, and a check of the Hindi and Marathi by a native-speaking medic.
 
 `public/mumbai-roads.json` is built from OpenStreetMap data, © OpenStreetMap contributors, under the [Open Database Licence](https://opendatacommons.org/licenses/odbl/). Fonts: Anybody and Instrument Sans, SIL Open Font License.

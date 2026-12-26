@@ -381,27 +381,99 @@ export function openStore(file: string, o: StoreOptions = {}) {
     return out.reverse().map(({ t, answer, minutes, kept }) => ({ daysAgo: Math.max(0, (nowMs - Date.parse(t)) / 864e5), answer, minutes, kept }))
   }
 
-  /** Migrate the old append-only JSONL log: 'result' lines become version 0 events, 'reset' becomes stats.reset.
-      Each line is imported once, however often this runs. */
+  /** One old-format log line. 'result' lines become version 0 events, 'reset' becomes stats.reset; anything else is skipped.
+      Each distinct line is taken once, however often it is offered (the hash of the line is remembered), so the server can
+      mirror each line as it writes it and still import the whole file again on the next start. */
+  function importLine(line: string): 'imported' | 'duplicate' | 'skipped' {
+    if (!line.trim()) return 'skipped'
+    let l: Record<string, unknown>; try { l = JSON.parse(line) } catch { return 'skipped' }
+    const at = typeof l?.at === 'string' && !isNaN(Date.parse(l.at)) ? new Date(l.at).toISOString() : null
+    const ok = at && (l.event === 'reset' || (l.event === 'result' && typeof l.hospital === 'string' && ['yes', 'no', 'silent'].includes(l.answer as string)))
+    if (!ok) return 'skipped'
+    return transaction(() => {
+      const hash = createHash('sha256').update(line.trim()).digest('hex')
+      if (q('INSERT INTO imported_lines (hash) VALUES (?) ON CONFLICT DO NOTHING').run(hash).changes === 0) return 'duplicate' as const
+      // The old case code is random and the need is not personal, so both are safe to keep; nothing else is copied.
+      if (l.event === 'reset') appendEvent({ type: 'stats.reset', actor: 'import', at, version: 0 })
+      else appendEvent({ hospitalId: l.hospital as string, type: 'result', payload: { hospital: l.hospital, need: l.need ?? null, answer: l.answer, minutes: typeof l.minutes === 'number' ? l.minutes : null, kept: typeof l.kept === 'boolean' ? l.kept : null }, actor: 'import', at, version: 0 })
+      return 'imported' as const
+    })
+  }
+  /** Migrate the old append-only JSONL log, every line through importLine, in one transaction. */
   function importLog(path: string): { imported: number; duplicates: number; skipped: number } {
     const n = { imported: 0, duplicates: 0, skipped: 0 }
     if (!fs.existsSync(path)) return n
     transaction(() => {
       for (const line of fs.readFileSync(path, 'utf8').split('\n')) {
         if (!line.trim()) continue
-        let l: Record<string, unknown>; try { l = JSON.parse(line) } catch { n.skipped++; continue }
-        const at = typeof l?.at === 'string' && !isNaN(Date.parse(l.at)) ? new Date(l.at).toISOString() : null
-        const ok = at && (l.event === 'reset' || (l.event === 'result' && typeof l.hospital === 'string' && ['yes', 'no', 'silent'].includes(l.answer as string)))
-        if (!ok) { n.skipped++; continue }
-        const hash = createHash('sha256').update(line.trim()).digest('hex')
-        if (q('INSERT INTO imported_lines (hash) VALUES (?) ON CONFLICT DO NOTHING').run(hash).changes === 0) { n.duplicates++; continue }
-        // The old case code is random and the need is not personal, so both are safe to keep; nothing else is copied.
-        if (l.event === 'reset') appendEvent({ type: 'stats.reset', actor: 'import', at, version: 0 })
-        else appendEvent({ hospitalId: l.hospital as string, type: 'result', payload: { hospital: l.hospital, need: l.need ?? null, answer: l.answer, minutes: typeof l.minutes === 'number' ? l.minutes : null, kept: typeof l.kept === 'boolean' ? l.kept : null }, actor: 'import', at, version: 0 })
-        n.imported++
+        const r = importLine(line); if (r === 'imported') n.imported++; else if (r === 'duplicate') n.duplicates++; else n.skipped++
       }
     })
     return n
+  }
+
+  // ---- Small reads the server needs: owner checks, timers after a restart, metrics, training data ----
+  /** Who created a request: the actor of its request.created event (the ambulance token's subject). */
+  function ownerOf(requestId: string): string | null {
+    const r = q("SELECT actor FROM events WHERE request_id = ? AND type = 'request.created' ORDER BY id LIMIT 1").get(requestId)
+    return r ? ((r.actor as string) ?? null) : null
+  }
+  /** Asks that still need a timer: open ones, and confirmed holds whose request has no outcome yet. */
+  function liveAsks(): AskRow[] {
+    return q(`SELECT a.* FROM asks a JOIN requests r ON r.id = a.request_id
+      WHERE a.status IN ('queued', 'ringing', 'possible', 'accepted') OR (a.status = 'confirmed' AND r.status = 'confirmed') ORDER BY a.id`).all().map(toAsk)
+  }
+  /** When this request's hospital was last confirmed (the hold started), or null. */
+  function confirmedAt(requestId: string): string | null {
+    const r = q("SELECT at FROM events WHERE request_id = ? AND type = 'request.confirmed' ORDER BY id DESC LIMIT 1").get(requestId)
+    return r ? (r.at as string) : null
+  }
+  /** When an ask last changed (for timers rebuilt after a restart). */
+  function askChangedAt(askId: number): string | null {
+    const r = q("SELECT at FROM events WHERE type LIKE 'ask.%' AND json_extract(payload, '$.askId') = ? ORDER BY id DESC LIMIT 1").get(askId)
+    return r ? (r.at as string) : null
+  }
+  /** Hospitals with a confirmed patient not yet arrived, and how many: the ranking's "inbound". */
+  function inbound(): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const r of q("SELECT a.hospital_id AS h, COUNT(*) AS n FROM asks a JOIN requests r ON r.id = a.request_id WHERE a.status = 'confirmed' AND r.status = 'confirmed' GROUP BY a.hospital_id").all()) out[r.h as string] = Number(r.n)
+    return out
+  }
+  /** Stores (or replaces) a user's PIN hash as given. The hash is made by the caller (auth.hashPin); the plain PIN never arrives here. */
+  function setUserPinHash(u: { id: string; role: 'control' | 'crew' | 'hospital'; hospitalId?: string | null; pinHash: string }) {
+    transaction(() => q('INSERT INTO users (id, role, hospital_id, pin_hash) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET role = excluded.role, hospital_id = excluded.hospital_id, pin_hash = excluded.pin_hash').run(u.id, u.role, u.hospitalId ?? null, u.pinHash))
+  }
+  function userPinHash(id: string): string | null { const r = q('SELECT pin_hash FROM users WHERE id = ?').get(id); return r ? (r.pin_hash as string) : null }
+  /** The numbers the guide says to watch, straight from the tables and events. Times in seconds. */
+  function kpis() {
+    const requests: Record<RequestStatus, number> = { open: 0, confirmed: 0, closed: 0 }
+    for (const r of q('SELECT status, COUNT(*) AS n FROM requests GROUP BY status').all()) requests[r.status as RequestStatus] = Number(r.n)
+    const spans = (types: string[]) => {
+      const rows = q(`SELECT (julianday(MIN(e.at)) - julianday(r.created_at)) * 86400 AS s FROM requests r JOIN events e ON e.request_id = r.id
+        WHERE e.type IN (${types.map(() => '?').join(', ')}) GROUP BY r.id`).all(...types)
+      const v = rows.map(r => Math.max(0, Number(r.s)))
+      return { count: v.length, sum: v.reduce((a, b) => a + b, 0) }
+    }
+    const t = q('SELECT COALESCE(SUM(asked), 0) AS asked, COALESCE(SUM(silent), 0) AS silent, COALESCE(SUM(arrivals), 0) AS arrivals, COALESCE(SUM(kept), 0) AS kept FROM hospital_stats').get()!
+    const asks: Record<string, number> = {}
+    for (const r of q('SELECT status, COUNT(*) AS n FROM asks GROUP BY status').all()) asks[r.status as string] = Number(r.n)
+    return { requests, asks, firstAnswer: spans(['ask.possible', 'ask.refused', 'ask.silent']), toYes: spans(['ask.accepted']),
+      asked: Number(t.asked), silent: Number(t.silent), arrivals: Number(t.arrivals), broken: Number(t.arrivals) - Number(t.kept), events: lastSeq() }
+  }
+  /** Every past answer since the last reset, oldest first, for training: live asks (with their request's need and later
+      outcome) and imported 'result' lines. There is no personal data to return. */
+  function answerHistory(): { at: string; hospital: string; need: string | null; answer: 'yes' | 'no' | 'silent'; minutes: number | null; kept: boolean | null }[] {
+    const after = Number(q("SELECT COALESCE(MAX(id), 0) AS s FROM events WHERE type = 'stats.reset'").get()!.s)
+    const out: { at: string; hospital: string; need: string | null; answer: 'yes' | 'no' | 'silent'; minutes: number | null; kept: boolean | null; askId?: number }[] = []
+    const needOf = new Map<string, string>()
+    for (const e of q("SELECT * FROM events WHERE id > ? AND type IN ('request.created', 'result', 'ask.accepted', 'ask.refused', 'ask.silent', 'outcome') ORDER BY id").all(after).map(toEvent)) {
+      const p = e.payload
+      if (e.type === 'request.created') needOf.set(e.requestId!, p.need as string)
+      else if (e.type === 'result') out.push({ at: e.at, hospital: e.hospitalId!, need: (p.need as string) ?? null, answer: p.answer as 'yes' | 'no' | 'silent', minutes: (p.minutes as number) ?? null, kept: (p.kept as boolean) ?? null })
+      else if (e.type === 'outcome') { const a = out.findLast(x => x.askId === p.askId); if (a) a.kept = !!p.kept }
+      else out.push({ at: e.at, hospital: e.hospitalId!, need: needOf.get(e.requestId!) ?? null, answer: e.type === 'ask.accepted' ? 'yes' : e.type === 'ask.refused' ? 'no' : 'silent', minutes: e.type === 'ask.silent' ? null : (p.minutes as number) ?? null, kept: null, askId: p.askId as number })
+    }
+    return out.map(({ askId: _, ...r }) => r)
   }
 
   return {
@@ -410,7 +482,10 @@ export function openStore(file: string, o: StoreOptions = {}) {
     getAsk: (id: number) => mustAsk(id),
     asksFor: (requestId: string) => q('SELECT * FROM asks WHERE request_id = ? ORDER BY id').all(requestId).map(toAsk),
     beds: (hospitalId: string) => Object.fromEntries(q('SELECT kind, total, held FROM beds WHERE hospital_id = ?').all(hospitalId).map(r => [r.kind as string, { total: Number(r.total), held: Number(r.held) }])),
-    events, lastSeq, stats, rebuildProjections, state, snapshot, replay, statsAsOf, answersFor, importLog,
+    events, lastSeq, stats, rebuildProjections, state, snapshot, replay, statsAsOf, answersFor, importLog, importLine,
+    ownerOf, liveAsks, confirmedAt, askChangedAt, inbound, setUserPinHash, userPinHash, kpis, answerHistory,
+    /** A cheap query that fails if the database is unusable, for /healthz. */
+    ping: () => q('SELECT 1 AS ok').get()?.ok === 1,
     close: () => db.close(),
   }
 }
