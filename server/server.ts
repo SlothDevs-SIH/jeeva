@@ -34,6 +34,9 @@ export interface Options {
   /** One JSON access-log line per request on stdout. The command line turns it on; tests leave it off. */
   accessLog?: boolean
   tokenTtlSec?: number; registryFile?: string; twinHours?: number
+  /** The address phones use to reach this server, for SMS answer links (e.g. https://jeeva.example.org). Default: PUBLIC_URL,
+      else worked out from where the server listens: the first Wi-Fi address with --lan, localhost otherwise. */
+  publicUrl?: string
   deadlineMs?: OrchestratorOptions['deadlineMs']; possibleMs?: number; holdMin?: number; queueMs?: number; sweepMs?: number; retryMs?: number
   provider?: OrchestratorOptions['provider']; doctorPins?: Record<string, string>; createLimit?: number; breaker?: OrchestratorOptions['breaker']
 }
@@ -101,7 +104,7 @@ export function createApp(o: Options) {
     if (!s) return null
     if (kind === 'crew' && (s.role === 'control' || (s.role === 'crew' && s.cases.has(id)))) return () => (net.cases.some(c => c.code === id) ? { ...net.crewView(id), pace } : { gone: true })
     if (kind === 'hospital' && net.hospitals.some(h => h.id === id) && (s.role === 'control' || (s.role === 'hospital' && s.id === id))) return () => net.hospitalView(id)
-    if (kind === 'control' && s.role === 'control') return () => ({ ...net.controlView(), pace, codes: Object.fromEntries(codes), pins: Object.fromEntries(orch.pins), addresses: addresses() })
+    if (kind === 'control' && s.role === 'control') return () => ({ ...net.controlView(), pace, codes: Object.fromEntries(codes), pins: Object.fromEntries(orch.pins), addresses: addresses(), kpis: api.kpis() })
     return null
   }
   const push = () => { for (const s of streams) { const j = JSON.stringify(s.view()); if (j !== s.last) { s.last = j; s.beat = Date.now(); s.res.write(j + '\n') } else if (Date.now() - s.beat > 8000) { s.beat = Date.now(); s.res.write('\n') } } }
@@ -182,6 +185,12 @@ export function createApp(o: Options) {
     send(404, { error: 'Not found' })
   })
   function addresses() { const a = server.address(); if (!a || typeof a === 'string' || a.address === '127.0.0.1') return []; return Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal).map(n => `http://${n!.address}:${a.port}`) }
+  // SMS links must point at an address the desk's phone can open, so the base is set once the real port is known.
+  server.on('listening', () => {
+    const a = server.address(), fixed = o.publicUrl ?? process.env.PUBLIC_URL
+    if (fixed) return orch.calls.setLinkBase(fixed.replace(/\/+$/, '') + '/a/')
+    if (a && typeof a !== 'string') orch.calls.setLinkBase(`${addresses()[0] ?? `http://localhost:${a.port}`}/a/`)
+  })
   server.on('close', () => clearInterval(timer))
   let stopped: Promise<void> | null = null
   const stop = () => (stopped ??= new Promise<void>(r => { for (const s of streams) s.res.destroy(); api.closeStreams(); server.close(() => r()); server.closeAllConnections() })

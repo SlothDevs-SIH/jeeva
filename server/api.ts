@@ -5,10 +5,11 @@
 import type http from 'node:http'
 import fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import type { Network } from '../src/engine/network.ts'
+import { REASONS, type Network } from '../src/engine/network.ts'
 import { chanceOfYes, card, emptyRegistry, evaluate, fromJSON, liveCard, promote, register, shadowCompare, syntheticHistory, toJSON, type AskRecord, type Metrics, type Registry } from '../src/engine/ml.ts'
 import { rng } from '../src/engine/sim.ts'
 import { compareScenarios, type Spread } from '../src/engine/twin.ts'
+import { NEEDS as NEED_INFO } from '../src/engine/needs.ts'
 import type { Need } from '../src/engine/types.ts'
 import { AuthError, bearer, routeKey, signToken, verifyToken, verifyWebhook, type Claims, type Role } from './auth.ts'
 import { cacheAside, StillRunning, type FastMem } from './fastmem.ts'
@@ -196,6 +197,59 @@ export function createApi(ctx: ApiContext) {
     return out.join('\n') + '\n'
   }
 
+  // ---------- SMS fallback link: /a/:token ----------
+  // The desk missed the call, so it got an SMS with a one-time link. GET shows the ask without using the link up (a phone's
+  // link preview fetches it too); POST answers 1 or 2 and uses it. Plain HTML with a real form and no script, so it works
+  // on the oldest phone browser; JSON for clients that ask for it. Outside /api/ on purpose: the token is the key.
+  const esc = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
+  function page(res: http.ServerResponse, code: number, title: string, body: string) {
+    if (res.headersSent) return void res.end()
+    // This page's own policy: nothing loads from anywhere, and its form may post back here (the site-wide one says form-action 'none').
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' })
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Jeeva: ${esc(title)}</title><style>body{font:18px/1.4 system-ui,sans-serif;margin:0;padding:24px 16px;background:#f4f6f5;color:#06191d}main{max-width:32rem;margin:auto}button,select{font:inherit;width:100%;min-height:56px;margin:6px 0;border-radius:14px;border:2px solid #06191d}button{font-weight:700}.yes{background:#0b6b3a;color:#fff;border-color:#0b6b3a}.no{background:#a3202a;color:#fff;border-color:#a3202a}p{color:#2b4a50}</style></head><body><main><h1>${esc(title)}</h1>${body}</main></body></html>`)
+  }
+  const form = (req: http.IncomingMessage, raw: string) => {
+    if (!/^application\/x-www-form-urlencoded\b/.test(req.headers['content-type'] ?? '')) throw new ValidationError('Send the form')
+    const f = new URLSearchParams(raw), reason = f.get('reason')
+    return { digit: f.get('digit') ?? undefined, ...(reason ? { reason } : {}) }
+  }
+  function smsLink(req: http.IncomingMessage, res: http.ServerResponse, token: string) {
+    const method = req.method ?? 'GET', accept = String(req.headers.accept ?? '')
+    const asJson = method === 'GET' ? /\bapplication\/json\b/.test(accept) && !/\btext\/html\b/.test(accept) : /^application\/json\b/.test(req.headers['content-type'] ?? '')
+    ;(async () => {
+      if (method === 'GET') {
+        const v = orch.linkView(token), need = v.need && v.need in NEED_INFO ? NEED_INFO[v.need as Need].label.toLowerCase() : 'an emergency'
+        if (asJson) return send(res, 200, { ...v, how: 'POST {"digit":"1"} (possible) or {"digit":"2"} (no) to this address. The link works once.' })
+        return page(res, 200, 'An ambulance is asking for a bed', `<p>For <b>${esc(v.name)}</b>: a patient with <b>${esc(need)}</b>. Can your hospital take them? A duty doctor still has to accept by name with the PIN.</p>
+<form method="post"><button class="yes" name="digit" value="1">1 Possible, we can take them</button></form>
+<form method="post"><input type="hidden" name="digit" value="2"><select name="reason" aria-label="Reason"><option value="">No reason given</option>${(REASONS as readonly string[]).map(r => `<option>${esc(r)}</option>`).join('')}</select><button class="no">2 No, we cannot</button></form>
+<p>This link works once. If you are not the emergency desk, close this page.</p>`)
+      }
+      const raw = await readBody(req, 2000)
+      const r = orch.answerLink(token, asJson ? json(req, raw) : form(req, raw))
+      if (asJson) return send(res, 200, r)
+      return page(res, 200, r.call === 'possible' ? 'Thank you: you said possible' : 'Thank you: you said no', r.call === 'possible'
+        ? `<p>The ambulance crew can see it now. The duty doctor must accept by name with the PIN on the Jeeva hospital screen, or the crew will keep asking others.</p>`
+        : `<p>The crew will ask another hospital. Nothing else to do.</p>`)
+    })().catch(e => {
+      if ((e as { status?: number }).status === 413) req.resume()
+      if (asJson) return fail(res, e)
+      const s = (e as { status?: unknown }).status, known = typeof s === 'number' && STATUSES.has(s)
+      if (!known) console.error(e)
+      page(res, known ? s : 500, s === 410 || s === 404 ? 'This link no longer works' : 'That did not work', `<p>${esc(known ? (e as Error).message : 'Something went wrong on the server')}.</p><p>The ambulance crew can still reach you by phone.</p>`)
+    })
+  }
+
+  /** The same operational numbers as /metrics, as plain averages for the control screen. Read at most every 2 s, since the
+      control stream is rebuilt on every engine tick and the two time spans scan the event log. */
+  let kpiCache: { at: number; v: ReturnType<typeof kpiNow> } | null = null
+  function kpiNow() {
+    const k = store.kpis(), avg = (s: { sum: number; count: number }) => (s.count ? Math.round(s.sum / s.count) : null)
+    return { firstAnswerSec: avg(k.firstAnswer), firstAnswerN: k.firstAnswer.count, toYesSec: avg(k.toYes), toYesN: k.toYes.count, asked: k.asked, silentShare: k.asked ? k.silent / k.asked : null, arrivals: k.arrivals, broken: k.broken }
+  }
+  const kpis = () => { const now = Date.now(); if (!kpiCache || now - kpiCache.at > 2000) { try { kpiCache = { at: now, v: kpiNow() } } catch { return kpiCache?.v ?? null } } return kpiCache.v }
+
   /** Returns true if this module answered the request. */
   function handle(req: http.IncomingMessage, res: http.ServerResponse, u: URL, ip: string): boolean {
     const method = req.method ?? 'GET', p = u.pathname
@@ -205,6 +259,11 @@ export function createApi(ctx: ApiContext) {
     }
     if (method === 'GET' && p === '/metrics') {
       try { const body = metrics(); res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(body) } catch (e) { fail(res, e) }
+      return true
+    }
+    const sm = /^\/a\/([^/]{1,100})$/.exec(p)
+    if (sm) {
+      if (method === 'GET' || method === 'POST') smsLink(req, res, sm[1]); else send(res, 405, { error: 'Method not allowed' })
       return true
     }
     if (method === 'GET' && p === '/api/phones') {
@@ -244,5 +303,5 @@ export function createApi(ctx: ApiContext) {
     return true
   }
 
-  return { handle, metrics, closeStreams: () => { for (const s of streams) s.destroy() } }
+  return { handle, metrics, kpis, closeStreams: () => { for (const s of streams) s.destroy() } }
 }

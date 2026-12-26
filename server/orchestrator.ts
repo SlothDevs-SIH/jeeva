@@ -272,12 +272,26 @@ export function createOrchestrator(o: OrchestratorOptions) {
     return { ok: true, requestId, status: store.getRequest(requestId).status, reasked, fallback: reasked.length ? null : b.treated ? null : calls.fallbackFor(requestId) }
   }
 
-  function webhook(e: { callId: string; digit?: string; status: 'queued' | 'ringing' | 'answered' | 'busy' | 'no-answer' | 'failed' | 'completed' }) { return calls.handleWebhook(e) }
+  // ---- the SMS fallback link (/a/:token): opened on the desk's phone after a missed call. No login: the one-time token is
+  // the key, and it names one ask of one hospital, so it cannot answer for anyone else.
+  function linkView(token: string) {
+    const a = calls.peekSmsLink(token)
+    return { hospital: a.hospital, name: name(a.hospital), need: a.need ?? null, call: a.state }
+  }
+  function answerLink(token: string, body: unknown) {
+    const b = validate(SCHEMAS.answer, body) // bad input must not burn the one use
+    const a = calls.redeemSmsLink(token)
+    // Store and screens follow through onCall: silent -> possible | refused (store TRANSITIONS).
+    const done = calls.answer(a.askId, b.digit, b.reason ?? (b.digit === '2' ? 'Said no by SMS link' : undefined))
+    return { askId: Number(a.askId), requestId: a.requestId, hospital: a.hospital, name: name(a.hospital), call: done.state, status: store.getAsk(Number(a.askId)).status }
+  }
+
+  function webhook(e:{ callId: string; digit?: string; status: 'queued' | 'ringing' | 'answered' | 'busy' | 'no-answer' | 'failed' | 'completed' }) { return calls.handleWebhook(e) }
 
   async function close() { closed = true; clearInterval(sweepTimer); await queue.stop(); await ready }
 
   return {
     calls, provider, queue, breaker, deadlines, outbox, ready, pins, checkDoctorPin, contacts,
-    view, subscribe, ownerCheck, createRequest, answer, accept, confirm, outcome, webhook, close, sweep,
+    view, subscribe, ownerCheck, createRequest, answer, accept, confirm, outcome, linkView, answerLink, webhook, close, sweep,
   }
 }

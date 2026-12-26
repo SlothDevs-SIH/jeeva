@@ -233,11 +233,25 @@ export class CallService {
     return { ...a }
   }
 
+  /** Where SMS links point. The server sets it once it knows its real address (a LAN IP or PUBLIC_URL), since a link to
+      localhost is useless on the desk's phone. Only links sent from then on carry the new base. */
+  setLinkBase(base: string): void { this.o.linkBase = base.endsWith('/') ? base : base + '/' }
+  get linkBase(): string { return this.o.linkBase }
+
+  /** Looks at an SMS link without using it up, for the GET answer page. A phone's link preview fetches the page too,
+      and must not burn the one use before a person has pressed anything. */
+  peekSmsLink(token: string): AskCall {
+    const l = this.link(token)
+    if (l.expires <= this.o.clock.now()) throw new CallError(410, 'This link has expired')
+    const a = this.asks.get(l.askId)!
+    if (!MOVES[a.state].link) throw new CallError(410, 'This ask is closed')
+    return { ...a }
+  }
+
   /** Opens an SMS link. Works once, before it expires; returns the ask so the server can show the answer page. */
   redeemSmsLink(token: string): AskCall {
-    const h = typeof token === 'string' && /^[\w-]{20,64}$/.test(token) ? sha(token) : '', l = this.links.get(h)
-    if (!l) throw new CallError(404, 'This link has been used or is not valid')
-    this.links.delete(h) // single use, whatever happens next
+    const l = this.link(token)
+    this.links.delete(sha(token)) // single use, whatever happens next
     if (l.expires <= this.o.clock.now()) throw new CallError(410, 'This link has expired')
     const a = this.asks.get(l.askId)!
     if (!MOVES[a.state].link) throw new CallError(410, 'This ask is closed')
@@ -261,6 +275,11 @@ export class CallService {
     return { needed: asks.length > 0 && asks.every(a => DEAD.includes(a.state)), dial, emergency: '108' }
   }
 
+  private link(token: string) {
+    const l = typeof token === 'string' && /^[\w-]{20,64}$/.test(token) ? this.links.get(sha(token)) : undefined
+    if (!l) throw new CallError(404, 'This link has been used or is not valid')
+    return l
+  }
   private need(askId: string) { const a = this.asks.get(askId); if (!a) throw new CallError(404, 'No such ask'); return a }
 
   private press(a: AskCall, digit: '1' | '2', via: 'phone' | 'screen', reason?: string) {

@@ -91,13 +91,18 @@ export class Conflict extends StoreError { status = 409 }
 export class NotFound extends StoreError { status = 404 }
 export class IllegalTransition extends StoreError { status = 422 }
 
-/** Section 6 state machine. 'confirmed' is reachable only through confirm(), which also holds a bed. */
+/** Section 6 state machine. 'confirmed' is reachable only through confirm(), which also holds a bed.
+    silent -> possible | refused is the SMS fallback: the call service's silent|failed -> link -> 1|2 (telephony.ts MOVES).
+    The store has no 'link' (or 'failed') status of its own: it keeps 'silent', the last real answer, until the link is
+    answered, so old database files need no new CHECK value. The ask.silent event stays in the log, so the hospital's
+    record still shows it missed the call. */
 export const TRANSITIONS: Record<AskStatus, readonly AskStatus[]> = {
   queued: ['ringing', 'released'],
   ringing: ['possible', 'refused', 'silent', 'released'],
   possible: ['accepted', 'released'],
   accepted: ['released'],
-  confirmed: [], refused: [], silent: [], released: [],
+  silent: ['possible', 'refused'],
+  confirmed: [], refused: [], released: [],
 }
 const OPEN: readonly AskStatus[] = ['queued', 'ringing', 'possible', 'accepted']
 const STAT_KEYS = ['asked', 'yes', 'no', 'silent', 'arrivals', 'kept'] as const

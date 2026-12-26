@@ -5,7 +5,10 @@ import { newKey, Outbox } from './outbox.ts'
 import { lastCase, refreshPhones, saveCase } from './offline.ts'
 
 export type Crew = CrewView & { pace: number }
-export type Control = ControlView & { pace: number; codes: Record<string, string>; addresses: string[] }
+/** Operational numbers from the server's store (see GET /metrics). Times in seconds; null when nothing was recorded yet. */
+export interface Kpis { firstAnswerSec: number | null; firstAnswerN: number; toYesSec: number | null; toYesN: number; asked: number; silentShare: number | null; arrivals: number; broken: number }
+/** pins and kpis come only from the server: the in-page demo has no duty doctors and no store. */
+export type Control = ControlView & { pace: number; codes: Record<string, string>; addresses: string[]; pins?: Record<string, string>; kpis?: Kpis | null }
 export interface Views { crew: Crew; hospital: HospitalView; family: FamilyView; control: Control }
 export interface Signal { online: boolean; at: number; dropped?: string }
 export type Got<K extends keyof Views> = Views[K] | { gone: true }

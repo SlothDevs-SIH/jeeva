@@ -16,10 +16,18 @@ try {
   ok(!(await text(crew)).includes('No doctor has said yes here yet'), 'no contradiction above the yes')
   await crew.click('Test a tunnel'); ok(await has(crew, 'No signal'), 'tunnel: says No signal'); await crew.sleep(700); await crew.click((await text(crew)).includes('Go to Causeway') ? 'Go to Causeway' : 'Take this yes instead'); ok(await has(crew, 'Not sent yet'), 'tunnel: the choice is marked not sent')
   await crew.click('Leave the tunnel'); ok(await has(crew, 'Confirmed by'), 'after the tunnel the choice is sent'); ok(await has(desk, 'On the way to you'), 'the hospital is told')
-  ok(await has(crew, 'You have arrived', 30000), 'arrives'); await crew.sleep(700); await crew.click('Turned away'); await has(crew, 'Did they refuse'); await crew.sleep(700); await crew.click('Yes, they refused'); ok(await has(crew, 'Asking again from here'), 'turned away: asks once to be sure, then says it is asking again'); ok(!(await crew.eval(() => document.querySelector('h1').innerText)).includes('Causeway'), 'and never sends the patient back')
+  ok(await has(crew, 'You have arrived', 30000), 'arrives'); await crew.sleep(700); await crew.click('Turned away')
+  // A tap just after the screen changed under the thumb is ignored on purpose (useSteady). If the live view moved at that moment, tap again, as a person would.
+  if (!await has(crew, 'Did they refuse', 3000)) { await crew.sleep(700); await crew.click('Turned away') }
+  ok(await has(crew, 'Did they refuse'), 'turned away: asks to be sure first'); await crew.sleep(700); await crew.click('Yes, they refused'); ok(await has(crew, 'Asking again from here'), 'turned away: asks once to be sure, then says it is asking again'); ok(!(await crew.eval(() => document.querySelector('h1').innerText)).includes('Causeway'), 'and never sends the patient back')
   ok(await crew.until(async () => { const k = (await (await caches.open((await caches.keys())[0])).keys()).map(r => r.url); return ['CityMap', 'App-', 'mumbai-roads'].every(n => k.some(x => x.includes(n))) }), 'the device keeps its own copy of the app and the roads')
+  const control = await A.open(u + 'control', 1280, 900)
+  ok(await has(control, 'Doctor PIN') && (await text(control)).includes(String(app.pins.get('causeway'))), 'control: shows each duty doctor PIN')
+  ok(await has(control, 'Operational numbers') && (await text(control)).includes('Time to first answer'), 'control: shows the operational numbers')
+  ok(await has(control, 'The rule in use now', 20000) && /INVENTED DATA/.test(await text(control)) && (await text(control)).includes('Brier'), 'control: the model panel says its data is invented and scores it against the rule')
+  await control.click('Run the twin'); ok(await has(control, 'Minutes saved vs nearest', 20000) && (await text(control)).includes('SIMULATED'), 'control: the digital twin table, marked simulated'); await control.close()
   await app.stop(); ok(await has(crew, 'No signal'), 'server off: says No signal'); await crew.send('Page.reload'); ok(await has(crew, 'Driving to') || await has(crew, 'You have arrived', 100), 'server off: a reload still shows the trip')
-  const real = [...crew.errors, ...desk.errors].filter(e => !/Failed to load resource|ERR_/.test(e)); ok(!real.length, 'no script errors ' + real.join(' | '))
+  const real = [...crew.errors, ...desk.errors, ...control.errors].filter(e => !/Failed to load resource|ERR_/.test(e)); ok(!real.length, 'no script errors ' + real.join(' | '))
 } catch (e) { bad++; console.error('FAIL', e) }
 clearTimeout(guard); A.close(); B.close(); await app.stop().catch(() => {}); await new Promise(r => setTimeout(r, 800)); try { fs.rmSync(DIR, { recursive: true, force: true }) } catch { /* Chrome may still hold a file */ }
 console.log(bad ? `${bad} failed` : 'All browser checks passed'); process.exit(bad ? 1 : 0)

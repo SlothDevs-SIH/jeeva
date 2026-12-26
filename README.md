@@ -76,11 +76,12 @@ The demo screens use their own simple routes (`/api/enter`, `/api/do/...`, `/api
 | `POST /webhooks/telephony` | the phone provider | Key presses and call status, signed with HMAC (`X-Signature: t=...,v1=...`) |
 | `GET /healthz` | anyone | `{"ok":true,"db":"ok"}`, or 503 if the database is broken |
 | `GET /metrics` | anyone who can reach the server | Prometheus text: requests, asks, time to first answer, time to yes, silent share, broken promises, queue, circuit breaker, HTTP errors |
-| `GET /api/model`, `GET /api/twin?runs=10` | control screen or admin | The model report and the digital twin scenarios |
+| `GET /api/model`, `GET /api/twin?runs=10` | control screen or admin | The model report and the digital twin scenarios (both also on the control screen) |
+| `GET /a/{token}`, `POST /a/{token}` | whoever holds the SMS link | The fallback after a missed call: a plain answer page (or JSON with `Accept: application/json`). Looking does not use the link; answering `digit=1` or `digit=2` does. One use, 10 minutes |
 
 Errors are JSON `{"error": "..."}` with 400 bad input, 401 not logged in, 403 not allowed, 404, 409 conflict, 429 too many (with `Retry-After`).
 
-**Getting a token.** Use the same codes as the screens. The crew code gives an ambulance token, a hospital code a desk token, a hospital code plus that hospital's duty doctor PIN a doctor token. The PINs are new each start and only this computer can read them: they are in the control data (`curl --max-time 1 localhost:4600/api/stream/control/all`, field `pins`). The control screen does not show them yet. On this computer, `{"role":"admin"}` with no code gives an admin token.
+**Getting a token.** Use the same codes as the screens. The crew code gives an ambulance token, a hospital code a desk token, a hospital code plus that hospital's duty doctor PIN a doctor token. The PINs are new each start and only this computer can read them: they are in the control data (`curl --max-time 1 localhost:4600/api/stream/control/all`, field `pins`), and on the control screen next to each hospital's code. On this computer, `{"role":"admin"}` with no code gives an admin token.
 
 ```
 curl -X POST localhost:4600/api/token -H "Content-Type: application/json" -d "{\"code\":\"123456\"}"
@@ -96,19 +97,20 @@ curl -X POST localhost:4600/api/requests -H "Content-Type: application/json" -H 
 | `DATABASE_FILE` | `data/jeeva.db` | The SQLite file. Back up this file (and `data/jeeva-log.jsonl`) to keep the records |
 | `JEEVA_SECRET` | random each start | Signs login tokens. At least 32 characters. Without it every token stops working when the server restarts |
 | `JEEVA_WEBHOOK_SECRET` | random each start | Shared with the phone provider to sign webhooks |
+| `PUBLIC_URL` | worked out at start | The address a desk's phone uses to reach this server, for SMS answer links. Without it: the first Wi-Fi address with `--lan`, else `http://localhost:PORT`. A domain here must also be in `ALLOWED_HOSTS` |
 | `ALLOWED_HOSTS` | none | Extra host names to answer to, comma-separated, e.g. a domain in front of Docker. Without it only `localhost` and IP addresses work |
 
 **What is real now and what is still simulated.**
 
-- Real: the store (requests, asks, beds and every event survive a restart; confirming is one transaction and two confirms for one last bed give one 200 and one 409), signed tokens with roles and per-record checks, hashed PINs, input checks, rate limits, idempotency keys, signed webhooks, the queue with retries and a circuit breaker, timers rebuilt from the store after a restart (a "maybe" nobody accepts is released after 10 minutes, a bed hold returns after 45), live updates, health and metrics.
+- Real: the store (requests, asks, beds and every event survive a restart; confirming is one transaction and two confirms for one last bed give one 200 and one 409), signed tokens with roles and per-record checks, hashed PINs, input checks, rate limits, idempotency keys, signed webhooks, the queue with retries and a circuit breaker, timers rebuilt from the store after a restart (a "maybe" nobody accepts is released after 10 minutes, a bed hold returns after 45), live updates, health and metrics, and the SMS answer page (a hospital that missed the call can still say yes or no by the one-time link; the store keeps the missed call in its record).
 - Simulated: the phone calls. A simulated provider plays every hospital's phone (each one acts out its invented manner), so no call or SMS leaves the computer. A real provider such as Exotel would plug into the same interface, but none is connected and none has been tried.
 - In-process stand-ins: SQLite stands in for PostgreSQL, and the fast memory and queue live inside the server instead of Redis and BullMQ. They are written to the same interfaces so a real Postgres or Redis client could replace them, but that has not been done, so the server runs as one process on one machine.
-- The model report trains on **invented** history until the server has recorded at least 200 real answers, and says so in its reply. The live ranking still uses the simple rule; the model only runs in shadow. The twin's numbers are simulated too.
+- The model report trains on **invented** history until the server has recorded at least 200 real answers, and says so in its reply. The live ranking still uses the simple rule; the model only runs in shadow. The twin's numbers are simulated too. The control screen shows both, plus time to first answer, time to yes, silent share and broken promises, each marked as coming from invented hospitals.
 - The REST requests and the demo screens share hospitals, ranking and records, but a request made through the API does not appear on the demo screens.
 
 ## Tests
 
-`npm test` runs the rules, server, store, queue, security, call service, model, twin and API tests (the API tests start a real server on a spare port with an in-memory database). `npm run test:browser` drives real Chrome through a two-device case, a tunnel and a reload with the server switched off (build first; needs Google Chrome).
+`npm test` runs the rules, server, store, queue, security, call service, model, twin and API tests (the API tests start a real server on a spare port with an in-memory database). `npm run test:browser` drives real Chrome through a two-device case, a tunnel, the control screen's PINs, model, twin and numbers, and a reload with the server switched off (build first; needs Google Chrome).
 
 ## What the simulation says, honestly
 

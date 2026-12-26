@@ -176,6 +176,29 @@ describe('REST API', () => {
     expect(s.view(id).asks.every(a => a.status === 'silent')).toBe(true)
   })
 
+  it('answers by the SMS link after a missed call: GET shows it, POST uses it once, the store follows', async () => {
+    const s = await up({ deadlineMs: 150 }), [a, b, c] = s.top3(), amb = await s.crew(), id = (await s.create(amb)).body.requestId
+    expect(await s.until(() => s.view(id).asks.every(x => x.status === 'silent' && x.smsSent), 3000)).toBe(true)
+    const link = (h: string) => s.app.orch.provider.sms.filter(m => m.to === `sim-desk:${h}`).at(-1)!.text.split(' ').at(-1)!
+    expect(link(a).startsWith(`http://localhost:${new URL(s.base).port}/a/`)).toBe(true) // the real port, not the default
+    const pa = new URL(link(a)).pathname, pb = new URL(link(b)).pathname, pc = new URL(link(c)).pathname
+    const g = await s.call('GET', pa); expect(g.status).toBe(200); expect(g.headers.get('content-type')).toMatch(/^text\/html/)
+    expect(g.body).toContain('stroke'); expect(g.body).toContain('name="digit" value="1"'); expect(g.headers.get('content-security-policy')).toContain("form-action 'self'")
+    expect((await s.call('GET', pa, undefined, undefined, { Accept: 'application/json' })).body).toMatchObject({ hospital: a, call: 'silent', need: 'stroke' })
+    expect((await s.post(pa, { digit: '3' })).status).toBe(400) // bad input does not burn the link
+    expect((await s.call('POST', pa, 'digit=1', undefined, { 'Content-Type': 'text/plain' })).status).toBe(400)
+    const r = await s.call('POST', pa, 'digit=1', undefined, { 'Content-Type': 'application/x-www-form-urlencoded' }); expect(r.status).toBe(200); expect(r.body).toContain('you said possible')
+    expect(s.askOf(id, a)).toMatchObject({ status: 'possible', call: 'possible' })
+    expect((await s.post(pa, { digit: '1' })).status).toBe(404); expect((await s.call('GET', pa)).status).toBe(404) // one use
+    expect((await s.post(pb, { digit: '2', reason: 'No bed free' })).body).toMatchObject({ hospital: b, call: 'refused', status: 'refused' })
+    expect(s.app.store.events().filter(e => e.payload.askId === s.askOf(id, b).askId).map(e => e.type)).toEqual(['ask.sent', 'ask.ringing', 'ask.silent', 'ask.refused'])
+    expect((await s.post(`/api/asks/${s.askOf(id, a).askId}/accept`, { doctor: 'Dr Rao', pin: PIN }, await s.doctor(a))).status).toBe(200)
+    expect((await s.post(`/api/requests/${id}/confirm`, { hospital: a }, amb)).status).toBe(200)
+    const late = await s.call('GET', pc); expect(late.status).toBe(404); expect(late.body).toContain('no longer works') // settled: c's link is dead
+    expect(s.askOf(id, c).status).toBe('silent') // and the store keeps its real answer
+    expect((await s.call('PUT', pa)).status).toBe(405)
+  })
+
   it('keeps requests and timers across a restart (durable store)', async () => {
     const d = dir(), dbFile = path.join(d, 'jeeva.db'), logFile = path.join(d, 'log.jsonl')
     const s = await up({ dbFile, logFile }), [a] = s.top3(), amb = await s.crew(), id = (await s.create(amb)).body.requestId

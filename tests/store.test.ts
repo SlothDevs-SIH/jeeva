@@ -84,6 +84,17 @@ describe('requests and asks', () => {
     expect(() => s.setAskStatus(b.id, 'accepted')).toThrow(/named doctor/)
     expect(new IllegalTransition('x').status).toBe(422)
   })
+  it('lets a silent ask be answered later by the SMS link, and nothing else', () => {
+    const r = s.createRequest({ need: 'stroke' }), a = s.addAsk(r.id, 'a'), c = s.addAsk(r.id, 'c')
+    s.setAskStatus(a.id, 'ringing'); s.setAskStatus(a.id, 'silent')
+    expect(() => s.setAskStatus(a.id, 'accepted', { doctor: 'X' })).toThrow(IllegalTransition) // the link says maybe first
+    expect(() => s.setAskStatus(a.id, 'ringing')).toThrow(IllegalTransition)
+    s.setAskStatus(a.id, 'possible'); s.setAskStatus(a.id, 'accepted', { doctor: 'Dr Rao' })
+    expect(s.events().filter(e => e.payload.askId === a.id).map(e => e.type)).toEqual(['ask.sent', 'ask.ringing', 'ask.silent', 'ask.possible', 'ask.accepted'])
+    s.setAskStatus(c.id, 'ringing'); s.setAskStatus(c.id, 'silent'); s.setAskStatus(c.id, 'refused')
+    expect(() => s.setAskStatus(c.id, 'possible')).toThrow(IllegalTransition) // a no by link is final too
+    expect(s.replay()).toEqual(s.state())
+  })
   it('records answer minutes from when the phone rang', () => {
     const r = s.createRequest({ need: 'stroke' }), a = accept(s, r.id, 'a')
     expect(a.doctor).toBe('Dr Rao')

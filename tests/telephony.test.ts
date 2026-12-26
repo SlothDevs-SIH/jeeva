@@ -76,6 +76,20 @@ describe('call service', () => {
     expect(t.svc.get(id)!.state).toBe('silent')
   })
 
+  it('looking at an SMS link does not use it up; a changed link base reaches the next SMS', async () => {
+    const t = setup({ '+911111': { kind: 'ring' } }), id = t.ask()
+    t.svc.setLinkBase('http://192.168.1.5:4600/a')
+    expect(t.svc.linkBase).toBe('http://192.168.1.5:4600/a/')
+    await t.svc.dial(id); await t.tick(40_000)
+    expect(t.sim.sms[0].text).toContain('http://192.168.1.5:4600/a/')
+    const tok = t.token()
+    expect(t.svc.peekSmsLink(tok)).toMatchObject({ state: 'silent', askId: id })
+    expect(t.svc.peekSmsLink(tok).state).toBe('silent') // still there
+    expect(t.svc.redeemSmsLink(tok).state).toBe('link')
+    expect(errStatus(() => t.svc.peekSmsLink(tok))).toBe(404)
+    expect(t.svc.answer(id, '2', 'No bed').state).toBe('refused')
+  })
+
   it('a duplicate webhook does nothing, and an unknown call is ignored', async () => {
     const t = setup({ '+911111': { kind: 'ring' } }), id = t.ask()
     await t.svc.dial(id)
