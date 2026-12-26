@@ -60,9 +60,11 @@ async function up(o: Partial<Options> = {}) {
 
 /** Takes a request to "accepted" at hospital h: the desk says 1 on screen, the duty doctor accepts with the PIN. */
 async function acceptAt(s: Awaited<ReturnType<typeof up>>, id: string, h: string) {
+  // Tokens first: the doctor's needs a slow PIN check, which must not eat into the time a maybe is held open.
+  const desk = await s.desk(h), doc = await s.doctor(h)
   await s.until(() => s.askOf(id, h)?.status === 'ringing')
-  expect((await s.post(`/api/asks/${s.askOf(id, h).askId}/answer`, { digit: '1' }, await s.desk(h))).status).toBe(200)
-  const r = await s.post(`/api/asks/${s.askOf(id, h).askId}/accept`, { doctor: 'Dr Meera Rao', pin: PIN }, await s.doctor(h)); expect(r.status).toBe(200)
+  expect((await s.post(`/api/asks/${s.askOf(id, h).askId}/answer`, { digit: '1' }, desk)).status).toBe(200)
+  const r = await s.post(`/api/asks/${s.askOf(id, h).askId}/accept`, { doctor: 'Dr Meera Rao', pin: PIN }, doc); expect(r.status).toBe(200)
 }
 
 describe('REST API', () => {
@@ -159,7 +161,7 @@ describe('REST API', () => {
   })
 
   it('releases a maybe that no doctor accepts, and returns a bed hold that expires', async () => {
-    const s = await up({ possibleMs: 150, holdMin: 0.01 }), [a, b] = s.top3(), amb = await s.crew(), id = (await s.create(amb)).body.requestId
+    const s = await up({ possibleMs: 1000, holdMin: 0.01 }), [a, b] = s.top3(), amb = await s.crew(), id = (await s.create(amb)).body.requestId
     await s.until(() => s.askOf(id, b).status === 'ringing')
     await s.post(`/api/asks/${s.askOf(id, b).askId}/answer`, { digit: '1' }, await s.desk(b))
     expect(await s.until(() => s.askOf(id, b).status === 'released', 2000)).toBe(true)
